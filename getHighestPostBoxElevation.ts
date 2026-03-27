@@ -1,4 +1,4 @@
-import { readFile, unlink, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -34,22 +34,13 @@ type BranchWithElevation = Branch & {
     elevationMeters: number;
 };
 
-type Checkpoint = {
-    inputPath: string;
-    totalPostboxes: number;
-    chunkSize: number;
-    elevations: number[];
-};
-
 const ELEVATION_API_EU_URL = "https://www.elevation-api.eu/v1/elevation";
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_INPUT_FILE = resolve(scriptDirectory, "allPostBoxes.json");
 const DEFAULT_OUTPUT_FILE = resolve(scriptDirectory, "postboxesByElevation.json");
-const DEFAULT_CHECKPOINT_FILE = resolve(scriptDirectory, "postboxesByElevation.checkpoint.json");
 const CHUNK_SIZE = 500;
 const REQUEST_DELAY_MS = 1000;
 const RETRY_COUNT = 5;
-const HOURLY_LIMIT_BACKOFF_MS = 60 * 60 * 1000;
 
 function truncateForLog(value: string, maxLength: number): string {
     if (value.length <= maxLength) {
@@ -176,15 +167,6 @@ function toBranchWithElevation(postboxes: Branch[], elevations: number[]): Branc
     });
 }
 
-async function tryReadCheckpoint(checkpointPath: string): Promise<Checkpoint | undefined> {
-    try {
-        const checkpointText = await readFile(checkpointPath, "utf-8");
-        return JSON.parse(checkpointText) as Checkpoint;
-    } catch {
-        return undefined;
-    }
-}
-
 async function main(): Promise<void> {
     // Test data source for allPostBoxes.json (unnecessary request headers removed):
     // fetch("https://api.post.at/branchservice/core/graphql", {
@@ -207,7 +189,6 @@ async function main(): Promise<void> {
     const inputPath = process.argv[2] ? resolve(process.argv[2]) : DEFAULT_INPUT_FILE;
     const outputPath = process.argv[3] ? resolve(process.argv[3]) : DEFAULT_OUTPUT_FILE;
     const maxPostboxesToProcess = parsePositiveInteger(process.argv[4]);
-    const checkpointPath = process.argv[5] ? resolve(process.argv[5]) : DEFAULT_CHECKPOINT_FILE;
 
     const fileText = await readFile(inputPath, "utf-8");
     const inputData = JSON.parse(fileText) as InputFile;
@@ -236,44 +217,13 @@ async function main(): Promise<void> {
             : activePostboxes.slice(0, maxPostboxesToProcess);
 
     const chunks = chunkArray(postboxesToProcess, CHUNK_SIZE);
-    const checkpoint = await tryReadCheckpoint(checkpointPath);
 
-    let checkpointElevations: number[] = [];
-    if (
-        checkpoint !== undefined &&
-        checkpoint.inputPath === inputPath &&
-        checkpoint.totalPostboxes === postboxesToProcess.length &&
-        checkpoint.chunkSize === CHUNK_SIZE &&
-        Array.isArray(checkpoint.elevations) &&
-        checkpoint.elevations.length <= postboxesToProcess.length
-    ) {
-        checkpointElevations = checkpoint.elevations;
-        console.log(
-            `Resuming from checkpoint: ${checkpointElevations.length}/${postboxesToProcess.length} postboxes already processed.`
-        );
-    }
+    let elevations: number[] = [];
 
-    const resumedChunkCount = Math.floor(checkpointElevations.length / CHUNK_SIZE);
-    const remainingFromPartialChunk = checkpointElevations.length % CHUNK_SIZE;
-    if (remainingFromPartialChunk !== 0) {
-        checkpointElevations = checkpointElevations.slice(0, resumedChunkCount * CHUNK_SIZE);
-        console.log("Checkpoint had partial chunk data and was trimmed to the last complete chunk.");
-    }
-
-    let elevations = checkpointElevations;
-
-    for (let index = resumedChunkCount; index < chunks.length; index += 1) {
+    for (let index = 0; index < chunks.length; index += 1) {
         const chunk = chunks[index];
         const chunkElevations = await getElevationsForChunk(chunk);
         elevations = elevations.concat(chunkElevations);
-
-        const checkpointToSave: Checkpoint = {
-            inputPath,
-            totalPostboxes: postboxesToProcess.length,
-            chunkSize: CHUNK_SIZE,
-            elevations
-        };
-        await writeFile(checkpointPath, JSON.stringify(checkpointToSave, null, 2), "utf-8");
 
         const isLastChunk = index === chunks.length - 1;
         console.log(`Processed chunk ${index + 1}/${chunks.length}`);
@@ -312,12 +262,6 @@ async function main(): Promise<void> {
 
     await writeFile(outputPath, JSON.stringify(topTen, null, 2), "utf-8");
     console.log(`Saved top 10 postboxes by elevation to ${outputPath}`);
-
-    try {
-        await unlink(checkpointPath);
-    } catch {
-        // Ignore cleanup issues for checkpoint file.
-    }
 }
 
 main().catch((error: unknown) => {
